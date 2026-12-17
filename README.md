@@ -11,6 +11,7 @@
   <img alt=".NET" src="https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
   <a href="../../releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/WGR-CN/WeatherAlert?color=orange"></a>
+  <a href="../../actions/workflows/build.yml"><img alt="Build" src="https://github.com/WGR-CN/WeatherAlert/actions/workflows/build.yml/badge.svg"></a>
 </p>
 
 ---
@@ -138,7 +139,7 @@ Copy-Item "源码/publish/天气预警.exe" "天气预警.exe" -Force
 │  └─ tools/
 │     ├─ build_locations.py     辖区数据合并脚本
 │     └─ data/                  原始 CSV / JSON 数据
-└─ .gitignore
+└─ .github/workflows/build.yml  推送 / 打标签时自动构建
 ```
 
 ## 运行数据位置

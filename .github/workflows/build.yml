@@ -1,0 +1,39 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish single-file exe
+        shell: pwsh
+        run: |
+          dotnet publish "源码/WeatherAlert/WeatherAlert.csproj" -c Release -o "源码/publish" -v minimal
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "源码/publish/天气预警.exe" "dist/WeatherAlert-win-x64.exe" -Force
+          Get-Item "dist/WeatherAlert-win-x64.exe" | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WeatherAlert-win-x64
+          path: dist/WeatherAlert-win-x64.exe
+          if-no-files-found: error

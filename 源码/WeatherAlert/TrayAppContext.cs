@@ -15,6 +15,7 @@ internal sealed class AppSnapshot
     public DateTimeOffset NextFetchAt { get; init; }
     public AppConfig Config { get; init; } = null!;
     public bool NoFetch { get; init; }
+    public QuakeMonitorSnapshot Quake { get; init; } = new();
 }
 
 internal sealed class LaunchOptions
@@ -29,6 +30,11 @@ internal sealed class LaunchOptions
     public bool NoFetch;
     public bool IsTestMode;
     public bool ShowSettings;
+    public bool DemoQuakeLocal;
+    public bool DemoQuakeRemote;
+    public int DemoQuakeCountdown = 15;
+    public int? DemoQuakeSeconds;
+    public string? DemoQuakeExitCode;
 }
 
 internal sealed class TrayAppContext : ApplicationContext
@@ -51,6 +57,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly ToolStripMenuItem _miExit = new("退出");
     private readonly BannerManager _banners;
     private readonly ToastService _toast;
+    private readonly QuakeMonitor _quake;
     private readonly System.Windows.Forms.Timer _tick = new() { Interval = 1000 };
     private System.Windows.Forms.Timer? _exitTimer;
 
@@ -76,6 +83,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _db = LocationDB.Load();
         _config = SettingsStore.Load();
         _config.Normalize();
+        SettingsStore.Save(_config); // 将新增的默认字段（如地震预警配置）写回配置文件
         _location = _db.DefaultSelection(_config.LocationId);
         if (_location.District.Id != _config.LocationId)
         {
@@ -97,6 +105,7 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             try { _tray!.ShowBalloonTip(5000, title, text, ToolTipIcon.Warning); } catch { }
         }));
+        _quake = new QuakeMonitor(Post, () => _config, () => _location, _toast, RaiseState);
 
         // 托盘菜单
         _menu = new ContextMenuStrip();
@@ -165,11 +174,21 @@ internal sealed class TrayAppContext : ApplicationContext
             var demo = MakeDemoAlert(_opt.DemoLevel);
             Post(() => _toast.Show(demo, silent: false));
         }
+        else if (_opt.DemoQuakeLocal)
+        {
+            Post(() => _quake.TestLocal(_opt.DemoQuakeCountdown,
+                _opt.DemoQuakeExitCode ?? _config.QuakeExitCode, _config.QuakeSound, _opt.DemoQuakeSeconds));
+        }
+        else if (_opt.DemoQuakeRemote)
+        {
+            Post(() => _quake.TestRemote());
+        }
 
         if (!_opt.NoFetch && !_opt.IsTestMode)
         {
             _nextFetchAt = DateTimeOffset.Now;
             FetchNow(false);
+            _quake.Start();
         }
 
         if (!_opt.Minimized && !_opt.IsTestMode)
@@ -193,6 +212,7 @@ internal sealed class TrayAppContext : ApplicationContext
         NextFetchAt = _nextFetchAt,
         Config = _config,
         NoFetch = _opt.NoFetch || _opt.IsTestMode,
+        Quake = _quake.GetSnapshot(),
     };
 
     private void Post(Action action)
@@ -351,7 +371,12 @@ internal sealed class TrayAppContext : ApplicationContext
             _banners.Enqueue(demo, Math.Clamp(seconds, 1, 600));
     }
 
-    public void OpenSettings(IWin32Window? owner)
+    public void TestQuakeLocal(int countdownSeconds, string exitCode, bool soundEnabled)
+        => _quake.TestLocal(countdownSeconds, exitCode, soundEnabled);
+
+        public void TestQuakeRemote() => _quake.TestRemote();
+
+        public void OpenSettings(IWin32Window? owner)
     {
         try
         {
@@ -377,6 +402,7 @@ internal sealed class TrayAppContext : ApplicationContext
 
         // 保留内部状态字段，避免设置窗口覆盖
         newCfg.Notified = _config.Notified;
+        newCfg.QuakeNotified = _config.QuakeNotified;
         newCfg.CloseHintShown = _config.CloseHintShown;
         newCfg.ToastHintShown = _config.ToastHintShown;
         newCfg.LocationId = newSel.District.Id;
@@ -388,8 +414,9 @@ internal sealed class TrayAppContext : ApplicationContext
         AutoStart.Apply(_config.AutoStart);
         _banners.DurationSeconds = _config.BannerSeconds;
         _banners.SoundEnabled = _config.SoundEnabled;
+        _quake.OnConfigApplied(locationChanged);
 
-        Log.Info($"应用设置：辖区={_location.Label}，小窗时长={_config.BannerSeconds}s，刷新={_config.PollSeconds}s，数据源={_config.SourceMode}，通知={_config.ToastEnabled}，声音={_config.SoundEnabled}，自启={_config.AutoStart}");
+        Log.Info($"应用设置：辖区={_location.Label}，小窗时长={_config.BannerSeconds}s，刷新={_config.PollSeconds}s，数据源={_config.SourceMode}，通知={_config.ToastEnabled}，声音={_config.SoundEnabled}，自启={_config.AutoStart}；地震={_config.QuakeEnabled}，全屏阈值={_config.QuakeLocalIntensity:0.0}度，通知震级=M{_config.QuakeNotifyMagnitude:0.0}，全屏时长={_config.QuakeFullscreenSeconds}s");
 
         if (locationChanged)
         {
@@ -495,6 +522,7 @@ internal sealed class TrayAppContext : ApplicationContext
         try { _exitTimer?.Stop(); _exitTimer?.Dispose(); } catch { }
         try { _tick.Stop(); _tick.Dispose(); } catch { }
         try { _banners.Dispose(); } catch { }
+        try { _quake.Dispose(); } catch { }
         try
         {
             _tray.Visible = false;

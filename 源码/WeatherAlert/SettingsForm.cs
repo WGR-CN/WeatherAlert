@@ -19,6 +19,15 @@ internal sealed class SettingsForm : Form
     private readonly CheckBox _chkAutoStart = new();
     private readonly ComboBox _cbSource = new();
 
+    // 地震预警
+    private readonly CheckBox _chkQuakeEnabled = new();
+    private readonly CheckBox _chkQuakeSound = new();
+    private readonly NumericUpDown _numQuakeIntensity = new();
+    private readonly NumericUpDown _numQuakeMag = new();
+    private readonly NumericUpDown _numQuakeSeconds = new();
+    private readonly TextBox _txtQuakeCode = new();
+    private readonly NumericUpDown _numQuakeCountdown = new();
+
     private static readonly int[] PollOptions = { 60, 180, 300, 600, 900, 1800 };
     private static readonly string[] PollLabels = { "1 分钟", "3 分钟", "5 分钟", "10 分钟", "15 分钟", "30 分钟" };
 
@@ -43,7 +52,7 @@ internal sealed class SettingsForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(640, 826);
+        ClientSize = new Size(640, 920);
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96f, 96f);
         DoubleBuffered = true;
@@ -254,6 +263,95 @@ internal sealed class SettingsForm : Form
             bx += 142;
         }
 
+        // ---------- 卡片 5：地震预警 ----------
+        var card5 = MakeCard(body, 676, 352, "地震预警",
+            "官方速报 + EEW 秒级预警；本辖区预估烈度达阈值时全屏霸屏，其他辖区仅推通知（不倒计时）");
+        SetupCheck(_chkQuakeEnabled, "启用地震预警（EEW 秒级预警 + 官方速报；异常时自动降级为仅官方速报）", new Point(20, 64), _config.QuakeEnabled);
+        SetupCheck(_chkQuakeSound, "全屏预警时循环播放警报声", new Point(20, 96), _config.QuakeSound);
+        card5.Controls.AddRange(new Control[] { _chkQuakeEnabled, _chkQuakeSound });
+
+        card5.Controls.Add(MakeLabel("触发全屏的预估本地烈度", new Point(20, 132), 9.5f));
+        SetupNum(_numQuakeIntensity, new Point(210, 128), 3, 12, 0.5m, 1, (decimal)_config.QuakeLocalIntensity, 78);
+        card5.Controls.Add(_numQuakeIntensity);
+        card5.Controls.Add(MakeLabel("度", new Point(294, 132), 9.5f));
+        card5.Controls.Add(MakeHint("默认 ≥ 5 度；达到即全屏霸屏（可在设置中调整）", new Point(324, 133), 260));
+
+        card5.Controls.Add(MakeLabel("全国地震通知最低震级", new Point(20, 168), 9.5f));
+        SetupNum(_numQuakeMag, new Point(210, 164), 0, 9, 0.1m, 1, (decimal)_config.QuakeNotifyMagnitude, 78);
+        card5.Controls.Add(_numQuakeMag);
+        card5.Controls.Add(MakeLabel("级", new Point(294, 168), 9.5f));
+        card5.Controls.Add(MakeHint("低于阈值的远震不打扰；其他辖区仅通知", new Point(324, 169), 260));
+
+        card5.Controls.Add(MakeLabel("全屏预警持续时长", new Point(20, 204), 9.5f));
+        SetupNum(_numQuakeSeconds, new Point(210, 200), 10, 1800, 5m, 0, Math.Clamp(_config.QuakeFullscreenSeconds, 10, 1800), 78);
+        card5.Controls.Add(_numQuakeSeconds);
+        card5.Controls.Add(MakeLabel("秒", new Point(294, 204), 9.5f));
+        card5.Controls.Add(MakeHint("到时自动结束；提前解除必须输入应急退出码", new Point(324, 205), 260));
+
+        card5.Controls.Add(MakeLabel("全屏应急退出码", new Point(20, 240), 9.5f));
+        _txtQuakeCode.Font = Theme.UiFont(10f, FontStyle.Bold);
+        _txtQuakeCode.Location = new Point(210, 236);
+        _txtQuakeCode.Size = new Size(110, 28);
+        _txtQuakeCode.MaxLength = 6;
+        _txtQuakeCode.Text = _config.QuakeExitCode;
+        _txtQuakeCode.TextAlign = HorizontalAlignment.Center;
+        card5.Controls.Add(_txtQuakeCode);
+        card5.Controls.Add(MakeHint("4–6 位数字；全屏时输入后按 Enter 提前解除", new Point(330, 241), 250));
+
+        card5.Controls.Add(MakeHint("测试（使用上方当前填写的参数，不会保存设置，也不影响真实预警记录）：", new Point(20, 276), 560));
+        card5.Controls.Add(MakeLabel("模拟 S 波倒计时", new Point(20, 306), 9.5f));
+        SetupNum(_numQuakeCountdown, new Point(170, 302), 3, 120, 1m, 0, 15, 64);
+        card5.Controls.Add(_numQuakeCountdown);
+        card5.Controls.Add(MakeLabel("秒", new Point(238, 306), 9.5f));
+
+        var btnQuakeLocal = new Button
+        {
+            Text = "模拟本辖区强震（全屏）",
+            Font = Theme.UiFont(9.5f, FontStyle.Bold),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(0xDC, 0x26, 0x26),
+            ForeColor = Color.White,
+            Cursor = Cursors.Hand,
+            Size = new Size(166, 32),
+            Location = new Point(268, 300),
+            UseVisualStyleBackColor = false,
+        };
+        btnQuakeLocal.FlatAppearance.BorderSize = 0;
+        btnQuakeLocal.FlatAppearance.MouseOverBackColor = Color.FromArgb(0xB9, 0x1C, 0x1C);
+        btnQuakeLocal.Click += (_, _) =>
+        {
+            string code = (_txtQuakeCode.Text ?? "").Trim();
+            if (!IsValidExitCode(code))
+            {
+                MessageBox.Show(this, "应急退出码必须是 4–6 位数字，请先修改“全屏应急退出码”。", "地震预警测试", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                _txtQuakeCode.Focus();
+                _txtQuakeCode.SelectAll();
+                return;
+            }
+            _app.TestQuakeLocal((int)_numQuakeCountdown.Value, code, _chkQuakeSound.Checked);
+        };
+        card5.Controls.Add(btnQuakeLocal);
+
+        var btnQuakeRemote = new Button
+        {
+            Text = "模拟外地（仅通知）",
+            Font = Theme.UiFont(9.5f, FontStyle.Bold),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(0xFE, 0xF3, 0xC7),
+            ForeColor = Color.FromArgb(0x85, 0x4D, 0x0E),
+            Cursor = Cursors.Hand,
+            Size = new Size(146, 32),
+            Location = new Point(442, 300),
+            UseVisualStyleBackColor = false,
+        };
+        btnQuakeRemote.FlatAppearance.BorderSize = 1;
+        btnQuakeRemote.FlatAppearance.BorderColor = Color.FromArgb(0xEA, 0xB3, 0x08);
+        btnQuakeRemote.FlatAppearance.MouseOverBackColor = Color.White;
+        btnQuakeRemote.Click += (_, _) => _app.TestQuakeRemote();
+        card5.Controls.Add(btnQuakeRemote);
+
+        body.Controls.Add(new Panel { Location = new Point(0, 1040), Size = new Size(1, 1) });
+
         Controls.Add(body);
         Controls.Add(footer);
         Controls.Add(header);
@@ -321,6 +419,22 @@ internal sealed class SettingsForm : Form
         cb.Checked = isChecked;
         cb.Cursor = Cursors.Hand;
     }
+
+    private static void SetupNum(NumericUpDown num, Point location, decimal min, decimal max, decimal increment, int decimals, decimal value, int width)
+    {
+        num.DecimalPlaces = decimals;
+        num.Minimum = min;
+        num.Maximum = max;
+        num.Increment = increment;
+        num.Value = Math.Clamp(value, min, max);
+        num.Font = Theme.UiFont(9.5f);
+        num.Location = location;
+        num.Size = new Size(width, 28);
+        num.TextAlign = HorizontalAlignment.Center;
+    }
+
+    private static bool IsValidExitCode(string code)
+        => code.Length is >= 4 and <= 6 && code.All(char.IsAsciiDigit);
 
     private static Panel MakeCard(Control parent, int y, int height, string title, string? subtitle)
     {
@@ -445,6 +559,14 @@ internal sealed class SettingsForm : Form
         else pollSeconds = _config.PollSeconds;
 
         string sourceMode = _cbSource.SelectedIndex switch { 1 => "xiaomi", 2 => "nmc", _ => "auto" };
+        string exitCode = (_txtQuakeCode.Text ?? "").Trim();
+        if (!IsValidExitCode(exitCode))
+        {
+            MessageBox.Show(this, "应急退出码必须是 4–6 位数字。", "天气预警", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _txtQuakeCode.Focus();
+            _txtQuakeCode.SelectAll();
+            return;
+        }
 
         ResultConfig = new AppConfig
         {
@@ -455,6 +577,12 @@ internal sealed class SettingsForm : Form
             ToastEnabled = _chkToast.Checked,
             SoundEnabled = _chkSound.Checked,
             AutoStart = _chkAutoStart.Checked,
+            QuakeEnabled = _chkQuakeEnabled.Checked,
+            QuakeLocalIntensity = (double)_numQuakeIntensity.Value,
+            QuakeNotifyMagnitude = (double)_numQuakeMag.Value,
+            QuakeFullscreenSeconds = (int)_numQuakeSeconds.Value,
+            QuakeExitCode = exitCode,
+            QuakeSound = _chkQuakeSound.Checked,
         };
         ResultSelection = sel;
         DialogResult = DialogResult.OK;

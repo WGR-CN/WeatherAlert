@@ -57,6 +57,56 @@ internal sealed class ToastService
         try { _fallbackBalloon?.Invoke(title, text); } catch { /* ignore */ }
     }
 
+    /// <summary>地震预警系统通知：本辖区强震用长时通知并静音（全屏警报声接管）；外地地震普通通知。</summary>
+    public void ShowQuake(QuakeEvent ev, bool localStrong, bool silent = false)
+    {
+        string prefix = ev.IsTest ? "【测试】" : (localStrong ? "【本辖区地震预警】" : "【地震预警】");
+        string title = prefix + ev.Place + " " + ev.MagnitudeText;
+        string eta = "";
+        if (localStrong)
+        {
+            int sec = QuakeMath.CeilSeconds(ev.CountdownNow);
+            eta = sec > 0 ? $" S 波预计约 {sec} 秒后到达，" : " 地震波已到达，";
+        }
+        string body = localStrong
+            ? $"{ev.OriginTime:MM-dd HH:mm:ss} 发生 {ev.MagnitudeText} 地震（{ev.DepthText}），距你约 {ev.DistanceKm:0} km，预估本地烈度 {ev.LocalIntensity:0.0} 度。{eta}已弹出全屏预警，请立即伏地、遮挡、手抓牢。"
+            : $"{ev.OriginTime:MM-dd HH:mm:ss} 发生 {ev.MagnitudeText} 地震（{ev.DepthText}），距你约 {ev.DistanceKm:0} km，预估本地烈度 {ev.LocalIntensity:0.0} 度，未达本辖区全屏阈值，仅推送通知。";
+        string attribution = "地震预警 · " + ev.SourceText +
+                             (ev.IsTest ? " · 测试" : (ev.IsEew ? $" · 第 {ev.ReportNum} 报" : " · 官方速报"));
+        string duration = localStrong || ev.Magnitude >= 5.0 ? "long" : "short";
+        try
+        {
+            EnsureReady();
+            string xml = BuildGenericToastXml(Truncate(title, 64), Truncate(body, 230), Truncate(attribution, 80),
+                "weatheralert://open", duration, silent);
+            var doc = new XmlDocument();
+            doc.LoadXml(xml);
+            var toast = new ToastNotification(doc);
+            ToastNotificationManager.CreateToastNotifier(AppUserModelId).Show(toast);
+            Log.Info("已发送地震系统通知：" + title);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("地震 Toast 发送失败，回退托盘气泡通知", ex);
+            TryBalloon(title, Truncate(body, 220));
+        }
+    }
+
+    private static string BuildGenericToastXml(string title, string body, string attribution, string launch, string duration, bool silent)
+    {
+        string audio = silent ? "<audio silent=\"true\"/>" : "<audio src=\"ms-winsoundevent:Notification.Default\"/>";
+        return $@"<toast activationType=""protocol"" launch=""{Esc(launch)}"" duration=""{duration}"">
+  <visual>
+    <binding template=""ToastGeneric"">
+      <text>{Esc(title)}</text>
+      <text>{Esc(body)}</text>
+      <text placement=""attribution"">{Esc(attribution)}</text>
+    </binding>
+  </visual>
+  {audio}
+</toast>";
+    }
+
     private void EnsureReady()
     {
         lock (_lock)

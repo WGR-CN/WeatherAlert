@@ -34,6 +34,19 @@ internal sealed class AppConfig
 
     public List<NotifiedItem> Notified { get; set; } = new();
 
+    // ---------- 地震预警 ----------
+    public bool QuakeEnabled { get; set; } = true;
+    /// <summary>预估本地烈度达到该值（度）时触发全屏霸屏预警</summary>
+    public double QuakeLocalIntensity { get; set; } = 5.0;
+    /// <summary>全国地震（非本辖区）推送系统通知的最低震级</summary>
+    public double QuakeNotifyMagnitude { get; set; } = 3.0;
+    /// <summary>全屏预警最短持续秒数（到时自动结束；提前解除需输入退出码）</summary>
+    public int QuakeFullscreenSeconds { get; set; } = 60;
+    /// <summary>全屏预警应急退出码（4–6 位数字）</summary>
+    public string QuakeExitCode { get; set; } = "123456";
+    public bool QuakeSound { get; set; } = true;
+    public List<NotifiedItem> QuakeNotified { get; set; } = new();
+
     public void Normalize()
     {
         if (string.IsNullOrWhiteSpace(LocationId)) LocationId = DefaultLocationId;
@@ -41,14 +54,26 @@ internal sealed class AppConfig
         PollSeconds = Math.Clamp(PollSeconds <= 0 ? 300 : PollSeconds, 60, 3600);
         if (SourceMode != "auto" && SourceMode != "xiaomi" && SourceMode != "nmc") SourceMode = "auto";
         Notified ??= new List<NotifiedItem>();
+        QuakeNotified ??= new List<NotifiedItem>();
         var now = DateTimeOffset.Now;
-        Notified = Notified.Where(x => x != null && !string.IsNullOrEmpty(x.Id))
+        Notified = PruneNotified(Notified, now);
+        QuakeNotified = PruneNotified(QuakeNotified, now);
+
+        QuakeLocalIntensity = Math.Clamp(double.IsFinite(QuakeLocalIntensity) ? QuakeLocalIntensity : 5.0, 1.0, 12.0);
+        QuakeNotifyMagnitude = Math.Clamp(double.IsFinite(QuakeNotifyMagnitude) ? QuakeNotifyMagnitude : 3.0, 0.0, 9.0);
+        QuakeFullscreenSeconds = Math.Clamp(QuakeFullscreenSeconds <= 0 ? 60 : QuakeFullscreenSeconds, 10, 1800);
+        string code = (QuakeExitCode ?? "").Trim();
+        if (code.Length < 4 || code.Length > 6 || !code.All(char.IsAsciiDigit)) code = "123456";
+        QuakeExitCode = code;
+    }
+
+    private static List<NotifiedItem> PruneNotified(List<NotifiedItem> items, DateTimeOffset now) =>
+        items.Where(x => x != null && !string.IsNullOrEmpty(x.Id))
             .GroupBy(x => x.Id).Select(g => g.OrderByDescending(v => v.Time).First())
             .Where(x => (now - x.Time).TotalDays <= 45)
             .OrderByDescending(x => x.Time)
             .Take(600)
             .ToList();
-    }
 
     public AppConfig Clone() => new()
     {
@@ -62,6 +87,13 @@ internal sealed class AppConfig
         CloseHintShown = CloseHintShown,
         ToastHintShown = ToastHintShown,
         Notified = Notified.Select(n => new NotifiedItem { Id = n.Id, Time = n.Time, Title = n.Title }).ToList(),
+        QuakeEnabled = QuakeEnabled,
+        QuakeLocalIntensity = QuakeLocalIntensity,
+        QuakeNotifyMagnitude = QuakeNotifyMagnitude,
+        QuakeFullscreenSeconds = QuakeFullscreenSeconds,
+        QuakeExitCode = QuakeExitCode,
+        QuakeSound = QuakeSound,
+        QuakeNotified = QuakeNotified.Select(n => new NotifiedItem { Id = n.Id, Time = n.Time, Title = n.Title }).ToList(),
     };
 }
 

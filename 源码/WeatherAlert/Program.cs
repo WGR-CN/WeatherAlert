@@ -18,6 +18,13 @@ internal static class Program
             return RunSelfTest(outFile);
         }
 
+        int sqIdx = Array.IndexOf(args, "--selftest-quake");
+        if (sqIdx >= 0)
+        {
+            string outFile = sqIdx + 1 < args.Length ? args[sqIdx + 1] : Path.Combine(Path.GetTempPath(), "quake_selftest.json");
+            return RunSelftestQuake(outFile);
+        }
+
         var opt = ParseArgs(args);
 
         // 单实例：第二次启动 / Toast 点击激活时，把“打开主界面”请求转给已运行的实例
@@ -93,6 +100,43 @@ internal static class Program
                     break;
                 case "--show-settings":
                     opt.ShowSettings = true;
+                    break;
+                case "--demo-quake":
+                    opt.IsTestMode = true;
+                    opt.NoFetch = true;
+                    opt.Minimized = true;
+                    opt.DemoQuakeLocal = true;
+                    if (i + 1 < args.Length && string.Equals(args[i + 1], "remote", StringComparison.OrdinalIgnoreCase))
+                    {
+                        opt.DemoQuakeLocal = false;
+                        opt.DemoQuakeRemote = true;
+                        i++;
+                    }
+                    else if (i + 1 < args.Length && string.Equals(args[i + 1], "local", StringComparison.OrdinalIgnoreCase))
+                    {
+                        i++;
+                    }
+                    break;
+                case "--demo-countdown":
+                    if (i + 1 < args.Length && int.TryParse(args[i + 1], out var dc))
+                    {
+                        opt.DemoQuakeCountdown = dc;
+                        i++;
+                    }
+                    break;
+                case "--demo-quake-seconds":
+                    if (i + 1 < args.Length && int.TryParse(args[i + 1], out var dqs))
+                    {
+                        opt.DemoQuakeSeconds = dqs;
+                        i++;
+                    }
+                    break;
+                case "--demo-exitcode":
+                    if (i + 1 < args.Length)
+                    {
+                        opt.DemoQuakeExitCode = args[i + 1];
+                        i++;
+                    }
                     break;
                 default:
                     if (a.StartsWith(ToastService.ProtocolScheme + "://", StringComparison.OrdinalIgnoreCase))
@@ -179,6 +223,80 @@ internal static class Program
             File.WriteAllText(outFile, JsonSerializer.Serialize(result, options), new UTF8Encoding(false));
             Log.Info($"自检完成：xiaomi={xiaomi.Success}({xiaomi.Alerts.Count}) nmc={nmc.Success}({nmc.Alerts.Count}) nmcDaye={nmcDaye.Success}({nmcDaye.Alerts.Count})");
             return xiaomi.Success && nmc.Success ? 0 : 2;
+        }
+        catch (Exception ex)
+        {
+            try { File.WriteAllText(outFile, ex.ToString(), new UTF8Encoding(false)); } catch { }
+            return 3;
+        }
+    }
+
+    private static int RunSelftestQuake(string outFile)
+    {
+        var options = new JsonSerializerOptions { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+        try
+        {
+            var db = LocationDB.Load();
+            var sel = db.DefaultSelection(AppConfig.DefaultLocationId);
+            var eew = QuakeSources.FetchEewAsync().GetAwaiter().GetResult();
+            var official = QuakeSources.FetchOfficialAsync().GetAwaiter().GetResult();
+
+            QuakeEvent EnrichCopy(QuakeEvent e)
+            {
+                var c = e.Clone();
+                QuakeMath.Enrich(c, sel.District.Lat, sel.District.Lon);
+                return c;
+            }
+            object Summ(QuakeFetchResult r, int take) => new
+            {
+                r.Success,
+                r.Source,
+                r.Error,
+                FetchedAt = r.FetchedAt.ToString("yyyy-MM-dd HH:mm:ss zzz"),
+                Count = r.Events.Count,
+                Latest = r.Events.OrderByDescending(e => e.OriginTime).Take(take).Select(e =>
+                {
+                    var c = EnrichCopy(e);
+                    return new
+                    {
+                        c.Key,
+                        c.Feed,
+                        c.Place,
+                        c.OriginTime,
+                        c.ReportTime,
+                        c.Lat,
+                        c.Lon,
+                        c.DepthKm,
+                        c.Magnitude,
+                        c.ReportNum,
+                        c.IsCancel,
+                        Domestic = QuakeSources.IsDomestic(c.Place),
+                        c.DistanceKm,
+                        c.LocalIntensity,
+                        SArrival = c.SArrival,
+                        CountdownSec = QuakeMath.CeilSeconds(c.CountdownNow),
+                    };
+                }).ToList(),
+            };
+
+            var result = new
+            {
+                time = DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz"),
+                location = new { sel.Label, sel.District.Lat, sel.District.Lon },
+                eew = Summ(eew, 3),
+                official = Summ(official, 8),
+                math = new
+                {
+                    formula = "I = (0.24 + 1.29M) - 3.49*log10(1 + Rh/10); S = Rh/3.5 km/s",
+                    m5_10km = Math.Round(QuakeMath.EstimateIntensity(5.0, 10), 2),
+                    m6_10km = Math.Round(QuakeMath.EstimateIntensity(6.0, 10), 2),
+                    m6_50km = Math.Round(QuakeMath.EstimateIntensity(6.0, 50), 2),
+                    s_50km_sec = Math.Round(50 / QuakeMath.SWaveSpeedKmPerSec, 2),
+                },
+            };
+            File.WriteAllText(outFile, JsonSerializer.Serialize(result, options), new UTF8Encoding(false));
+            Log.Info($"地震自检完成：eew={eew.Success}({eew.Events.Count}) official={official.Success}({official.Events.Count})");
+            return eew.Success && official.Success ? 0 : 2;
         }
         catch (Exception ex)
         {

@@ -241,6 +241,96 @@ internal sealed class LegendPanel : Control
     }
 }
 
+/// <summary>主界面地震预警状态条：显示地震数据源在线情况与最近一次地震（其他辖区不倒计时）。</summary>
+internal sealed class QuakeStripPanel : Control
+{
+    private QuakeMonitorSnapshot _s = new();
+    private string _sig = "";
+    private string _text = "地震预警：正在初始化…";
+    private Color _dot = Theme.TextSecondary;
+
+    public QuakeStripPanel()
+    {
+        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                 ControlStyles.ResizeRedraw, true);
+        BackColor = Theme.Bg;
+        Height = 42;
+    }
+
+    public void SetSnapshot(QuakeMonitorSnapshot s)
+    {
+        _s = s;
+        string sig = $"{s.Enabled}|{s.EewOnline}|{s.EewEverOk}|{s.OfficialOnline}|{s.OfficialEverOk}|{s.Latest?.Key}|{s.Latest?.Magnitude}|{s.Latest?.LocalIntensity:0.0}|{s.LocalThreshold}";
+        if (sig == _sig) return;
+        _sig = sig;
+        Build();
+        Invalidate();
+    }
+
+    private void Build()
+    {
+        if (!_s.Enabled)
+        {
+            _dot = Theme.TextSecondary;
+            _text = "地震预警：已关闭（可在“设置 → 地震预警”中开启）";
+            return;
+        }
+        if (!_s.EewEverOk && !_s.OfficialEverOk)
+        {
+            _dot = Theme.Warning;
+            _text = "地震预警：正在连接地震台网与地震预警网…";
+            return;
+        }
+
+        string src;
+        if (_s.EewOnline && _s.OfficialOnline) src = "EEW 预警 + 官方速报 在线";
+        else if (_s.EewOnline) src = _s.OfficialEverOk ? "EEW 在线 · 官方速报离线" : "EEW 在线 · 官方速报连接中";
+        else if (_s.OfficialOnline) src = _s.EewEverOk ? "EEW 离线（已降级）· 官方速报在线" : "EEW 连接中 · 官方速报在线";
+        else src = "数据源暂离线，正在重试";
+
+        if (_s.Latest == null)
+        {
+            _dot = _s.EewOnline || _s.OfficialOnline ? Theme.Success : Theme.Warning;
+            _text = $"地震预警：{src} · 等待地震数据…";
+            return;
+        }
+
+        var q = _s.Latest;
+        bool local = q.LocalIntensity >= _s.LocalThreshold;
+        _dot = local ? Theme.Danger : (_s.EewOnline || _s.OfficialOnline ? Theme.Success : Theme.Warning);
+        _text = $"地震预警：{src} · 最近地震 {q.ShortTimeText} {q.Place} {q.MagnitudeText} · 距你 {q.DistanceKm:0} km · 预估本地烈度 {q.LocalIntensity:0.0} 度 · {(local ? "达全屏阈值" : "仅通知")}";
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        g.Clear(Theme.Bg);
+
+        var rect = new RectangleF(22.5f, 5.5f, Math.Max(10, Width - 45f), Height - 11f);
+        using (var path = Theme.RoundedRect(rect, 9f))
+        using (var fill = new SolidBrush(Theme.Surface))
+        using (var border = new Pen(Theme.Border, 1f))
+        {
+            g.FillPath(fill, path);
+            g.DrawPath(border, path);
+        }
+        float cy = Height / 2f;
+        using (var dot = new SolidBrush(_dot))
+            g.FillEllipse(dot, 36, cy - 4, 8, 8);
+        using var font = Theme.UiFont(8.5f);
+        using var brush = new SolidBrush(Color.FromArgb(0x47, 0x55, 0x69));
+        using var sf = new StringFormat
+        {
+            LineAlignment = StringAlignment.Center,
+            FormatFlags = StringFormatFlags.NoWrap,
+            Trimming = StringTrimming.EllipsisCharacter,
+        };
+        g.DrawString(_text, font, brush, new RectangleF(52, 0, Math.Max(10, Width - 52 - 26), Height), sf);
+    }
+}
+
 /// <summary>无预警 / 加载中 / 获取失败时的占位卡片。</summary>
 internal sealed class EmptyStatePanel : Control
 {

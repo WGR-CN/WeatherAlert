@@ -6,6 +6,7 @@ internal sealed class MainForm : Form
     private readonly HeaderPanel _header;
     private readonly StatusPanel _status;
     private readonly LegendPanel _legend;
+    private readonly QuakeStripPanel _quakeStrip;
     private readonly FlowLayoutPanel _flow;
     private readonly Button _btnRefresh;
     private readonly Button _btnSettings;
@@ -42,6 +43,7 @@ internal sealed class MainForm : Form
         _status.Resize += (_, _) => LayoutButtons();
 
         _legend = new LegendPanel { Dock = DockStyle.Top, Height = 46 };
+        _quakeStrip = new QuakeStripPanel { Dock = DockStyle.Top, Height = 42 };
 
         _flow = new FlowLayoutPanel
         {
@@ -56,6 +58,7 @@ internal sealed class MainForm : Form
         _flow.Resize += (_, _) => RelayoutContent();
 
         Controls.Add(_flow);
+        Controls.Add(_quakeStrip);
         Controls.Add(_legend);
         Controls.Add(_status);
         Controls.Add(_header);
@@ -252,6 +255,7 @@ internal sealed class MainForm : Form
         }
         _status.DetailText = detail;
         _status.Invalidate();
+        _quakeStrip.SetSnapshot(s.Quake);
 
         if (_empty != null && !s.HasError && !(s.IsFetching && s.LastSuccess == null))
         {

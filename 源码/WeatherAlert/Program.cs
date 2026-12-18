@@ -25,6 +25,13 @@ internal static class Program
             return RunSelftestQuake(outFile);
         }
 
+        int suIdx = Array.IndexOf(args, "--selftest-unlock");
+        if (suIdx >= 0)
+        {
+            string outFile = suIdx + 1 < args.Length ? args[suIdx + 1] : Path.Combine(Path.GetTempPath(), "unlock_selftest.json");
+            return RunSelftestUnlock(outFile);
+        }
+
         var opt = ParseArgs(args);
 
         // 单实例：第二次启动 / Toast 点击激活时，把“打开主界面”请求转给已运行的实例
@@ -297,6 +304,96 @@ internal static class Program
             File.WriteAllText(outFile, JsonSerializer.Serialize(result, options), new UTF8Encoding(false));
             Log.Info($"地震自检完成：eew={eew.Success}({eew.Events.Count}) official={official.Success}({official.Events.Count})");
             return eew.Success && official.Success ? 0 : 2;
+        }
+        catch (Exception ex)
+        {
+            try { File.WriteAllText(outFile, ex.ToString(), new UTF8Encoding(false)); } catch { }
+            return 3;
+        }
+    }
+
+    private static int RunSelftestUnlock(string outFile)
+    {
+        var options = new JsonSerializerOptions { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+        try
+        {
+            // 1) 6 位退出码归一化
+            var badCfg = new AppConfig { QuakeExitCode = "1234" };
+            badCfg.Normalize();
+            var fourCfg = new AppConfig { QuakeExitCode = "12345" };
+            fourCfg.Normalize();
+            var okCfg = new AppConfig { QuakeExitCode = "654321" };
+            okCfg.Normalize();
+
+            // 2) 端到端加密往返 / 篡改 / 错密钥
+            string key1 = RemoteCrypto.GeneratePairKey();
+            string key2 = RemoteCrypto.GeneratePairKey();
+            string norm = RemoteCrypto.NormalizePairKey(RemoteCrypto.FormatPairKey(key1));
+            var k1 = RemoteCrypto.Derive(key1);
+            var k2 = RemoteCrypto.Derive(key2);
+            string plain = "{\"type\":\"unlock\",\"code\":\"654321\",\"中文\":\"测试\"}";
+            string enc = RemoteCrypto.Encrypt(k1.EncKey, RemoteCrypto.AadCmd, plain);
+            string? dec = RemoteCrypto.TryDecrypt(k1.EncKey, RemoteCrypto.AadCmd, Encoding.ASCII.GetBytes(enc));
+            string? wrongKey = RemoteCrypto.TryDecrypt(k2.EncKey, RemoteCrypto.AadCmd, Encoding.ASCII.GetBytes(enc));
+            string? wrongAad = RemoteCrypto.TryDecrypt(k1.EncKey, RemoteCrypto.AadState, Encoding.ASCII.GetBytes(enc));
+            byte[] tampered = Convert.FromBase64String(enc);
+            tampered[tampered.Length - 1] ^= 0x5A;
+            string? tamper = RemoteCrypto.TryDecrypt(k1.EncKey, RemoteCrypto.AadCmd, Encoding.ASCII.GetBytes(Convert.ToBase64String(tampered)));
+
+            // 3) 全屏窗口远程/键盘退出码校验（不显示窗口，仅构造对象测试逻辑）
+            var db = LocationDB.Load();
+            var sel = db.DefaultSelection(AppConfig.DefaultLocationId);
+            var now = DateTimeOffset.Now;
+            var ev = new QuakeEvent
+            {
+                Key = "selftest-unlock",
+                EventId = "TEST",
+                Feed = "test",
+                Source = "模拟数据（测试）",
+                Place = "离线解锁自检（不显示窗口）",
+                OriginTime = now,
+                ReportTime = now,
+                Lat = sel.District.Lat,
+                Lon = sel.District.Lon,
+                DepthKm = 10,
+                Magnitude = 6.0,
+                ReportNum = 1,
+                IsTest = true,
+            };
+            QuakeMath.Enrich(ev, sel.District.Lat, sel.District.Lon);
+            bool wrongCodeRejected;
+            bool rightCodeAccepted;
+            bool wasUnlocked;
+            string wrongMsg, rightMsg;
+            using (var form = new QuakeAlertForm(ev, 30, "654321", false))
+            {
+                wrongCodeRejected = !form.TryUnlockByCode("000000", out wrongMsg);
+                rightCodeAccepted = form.TryUnlockByCode("654321", out rightMsg);
+                wasUnlocked = form.WasUnlockedByCode;
+            }
+
+            var result = new
+            {
+                time = DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz"),
+                exitCodeNormalize = new { input4 = badCfg.QuakeExitCode == "123456", input5 = fourCfg.QuakeExitCode == "123456", valid6 = okCfg.QuakeExitCode == "654321" },
+                crypto = new
+                {
+                    pairKeyLength = key1.Length,
+                    normalizeOk = norm.Length == 20,
+                    roundTripOk = dec == plain,
+                    wrongKeyRejected = wrongKey == null,
+                    wrongAadRejected = wrongAad == null,
+                    tamperRejected = tamper == null,
+                    channel = k1.ChannelId,
+                },
+                unlock = new { wrongCodeRejected, rightCodeAccepted, wasUnlocked, wrongMsg, rightMsg },
+                pass = badCfg.QuakeExitCode == "123456" && fourCfg.QuakeExitCode == "123456" && okCfg.QuakeExitCode == "654321"
+                       && norm.Length == 20 && dec == plain && wrongKey == null && wrongAad == null && tamper == null
+                       && wrongCodeRejected && rightCodeAccepted && wasUnlocked,
+            };
+            File.WriteAllText(outFile, JsonSerializer.Serialize(result, options), new UTF8Encoding(false));
+            Log.Info("远程解锁自检完成：pass=" + result.pass);
+            return result.pass ? 0 : 2;
         }
         catch (Exception ex)
         {

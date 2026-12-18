@@ -1,4 +1,6 @@
 using System.IO.Pipes;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 
 namespace WeatherAlert;
 
@@ -58,8 +60,15 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly BannerManager _banners;
     private readonly ToastService _toast;
     private readonly QuakeMonitor _quake;
+    private readonly RemoteControlService _remote;
     private readonly System.Windows.Forms.Timer _tick = new() { Interval = 1000 };
     private System.Windows.Forms.Timer? _exitTimer;
+    private int _remoteUnlockFails;
+    private DateTimeOffset _remoteUnlockLockUntil = DateTimeOffset.MinValue;
+    private static readonly JsonSerializerOptions RemoteJsonOpts = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
 
     private readonly CancellationTokenSource _cts = new();
     private CancellationTokenSource? _fetchCts;
@@ -105,7 +114,9 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             try { _tray!.ShowBalloonTip(5000, title, text, ToolTipIcon.Warning); } catch { }
         }));
-        _quake = new QuakeMonitor(Post, () => _config, () => _location, _toast, RaiseState);
+        _quake = new QuakeMonitor(Post, () => _config, () => _location, _toast, RaiseState, OnQuakeNotifyForRemote);
+        _quake.FullscreenEnded += OnFullscreenEndedForRemote;
+        _remote = new RemoteControlService(OnRemoteCommand);
 
         // 托盘菜单
         _menu = new ContextMenuStrip();
@@ -191,6 +202,13 @@ internal sealed class TrayAppContext : ApplicationContext
             _quake.Start();
         }
 
+        if (!_opt.IsTestMode)
+        {
+            UpdateRemoteState();
+            _remote.OnConfigApplied(_config);
+            _remote.Start();
+        }
+
         if (!_opt.Minimized && !_opt.IsTestMode)
         {
             ShowMain(_opt.OpenAlertId, true);
@@ -232,11 +250,14 @@ internal sealed class TrayAppContext : ApplicationContext
     private void RaiseState()
     {
         try { StateChanged?.Invoke(); } catch (Exception ex) { Log.Error("刷新界面失败", ex); }
+        UpdateRemoteState();
     }
 
     private void OnTick()
     {
-        if (_opt.NoFetch || _opt.IsTestMode) return;
+        if (_opt.IsTestMode) return;
+        UpdateRemoteState();
+        if (_opt.NoFetch) return;
         if (!_isFetching && DateTimeOffset.Now >= _nextFetchAt)
         {
             FetchNow(false);
@@ -333,6 +354,7 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             _banners.Enqueue(alert);
         }
+        SendRemoteWeatherEvent(alert);
     }
 
     private WeatherAlert MakeDemoAlert(AlertLevel level)
@@ -415,8 +437,9 @@ internal sealed class TrayAppContext : ApplicationContext
         _banners.DurationSeconds = _config.BannerSeconds;
         _banners.SoundEnabled = _config.SoundEnabled;
         _quake.OnConfigApplied(locationChanged);
+        _remote.OnConfigApplied(_config);
 
-        Log.Info($"应用设置：辖区={_location.Label}，小窗时长={_config.BannerSeconds}s，刷新={_config.PollSeconds}s，数据源={_config.SourceMode}，通知={_config.ToastEnabled}，声音={_config.SoundEnabled}，自启={_config.AutoStart}；地震={_config.QuakeEnabled}，全屏阈值={_config.QuakeLocalIntensity:0.0}度，通知震级=M{_config.QuakeNotifyMagnitude:0.0}，全屏时长={_config.QuakeFullscreenSeconds}s");
+        Log.Info($"应用设置：辖区={_location.Label}，小窗时长={_config.BannerSeconds}s，刷新={_config.PollSeconds}s，数据源={_config.SourceMode}，通知={_config.ToastEnabled}，声音={_config.SoundEnabled}，自启={_config.AutoStart}；地震={_config.QuakeEnabled}，全屏阈值={_config.QuakeLocalIntensity:0.0}度，通知震级=M{_config.QuakeNotifyMagnitude:0.0}，全屏时长={_config.QuakeFullscreenSeconds}s，远程控制={_config.RemoteEnabled}");
 
         if (locationChanged)
         {
@@ -522,6 +545,7 @@ internal sealed class TrayAppContext : ApplicationContext
         try { _exitTimer?.Stop(); _exitTimer?.Dispose(); } catch { }
         try { _tick.Stop(); _tick.Dispose(); } catch { }
         try { _banners.Dispose(); } catch { }
+        try { _remote.Dispose(); } catch { }
         try { _quake.Dispose(); } catch { }
         try
         {
@@ -542,6 +566,505 @@ internal sealed class TrayAppContext : ApplicationContext
         try { _cts.Dispose(); } catch { }
         try { if (!_marshal.IsDisposed) _marshal.Dispose(); } catch { }
         ExitThread();
+    }
+
+    // ------------------------------------------------------------------
+    // 手机远程控制：状态快照、事件推送、指令处理
+    // ------------------------------------------------------------------
+
+    public string RemoteStatusText => _remote?.StatusText ?? "未启用";
+    public bool RemoteConnected => _remote?.IsConnected ?? false;
+
+    private void UpdateRemoteState()
+    {
+        try { _remote?.SetState(BuildRemoteStateJson()); }
+        catch (Exception ex) { Log.Warn("生成远程状态失败：" + ex.Message); }
+    }
+
+    private string BuildRemoteStateJson()
+    {
+        var now = DateTimeOffset.Now;
+        var qs = _quake.GetSnapshot();
+        var full = _quake.GetFullscreenInfo();
+        var top = _alerts.OrderByDescending(a => a.Level).FirstOrDefault();
+
+        object? latestQuake = null;
+        if (qs.Latest != null)
+        {
+            var q = qs.Latest;
+            latestQuake = new
+            {
+                place = q.Place,
+                magnitude = Math.Round(q.Magnitude, 1),
+                magnitudeText = q.MagnitudeText,
+                depthText = q.DepthText,
+                distanceKm = Math.Round(q.DistanceKm, 1),
+                localIntensity = Math.Round(q.LocalIntensity, 1),
+                localIntensityRoman = q.LocalIntensityRoman,
+                time = q.OriginTime.ToLocalTime().ToString("MM-dd HH:mm"),
+                source = q.SourceText,
+                isTest = q.IsTest,
+            };
+        }
+
+        object fullscreen;
+        if (full != null)
+        {
+            var ev = full.Event;
+            int cd = QuakeMath.CeilSeconds(ev.CountdownNow);
+            fullscreen = new
+            {
+                active = true,
+                isTest = ev.IsTest,
+                place = ev.Place,
+                magnitude = Math.Round(ev.Magnitude, 1),
+                magnitudeText = ev.MagnitudeText,
+                depthText = ev.DepthText,
+                distanceKm = Math.Round(ev.DistanceKm, 1),
+                localIntensity = Math.Round(ev.LocalIntensity, 1),
+                localIntensityRoman = ev.LocalIntensityRoman,
+                countdownSeconds = cd,
+                arrived = ev.CountdownNow <= TimeSpan.Zero,
+                autoCloseRemainingSeconds = (int)Math.Ceiling(Math.Max(0, full.AutoCloseRemainingSeconds)),
+                exitCodeLength = 6,
+                source = ev.SourceText,
+                originTime = ev.OriginTime.ToLocalTime().ToString("HH:mm:ss"),
+            };
+        }
+        else
+        {
+            fullscreen = new { active = false };
+        }
+
+        var state = new
+        {
+            type = "state",
+            v = 1,
+            ts = now.ToUnixTimeMilliseconds(),
+            pcVersion = "1.2.0",
+            locationId = _config.LocationId,
+            locationLabel = _location.Label,
+            locationProvince = _location.Province.Name,
+            locationCity = _location.City.Name,
+            locationDistrict = _location.District.Name,
+            settings = new
+            {
+                locationId = _config.LocationId,
+                bannerSeconds = _config.BannerSeconds,
+                pollSeconds = _config.PollSeconds,
+                sourceMode = _config.SourceMode,
+                toastEnabled = _config.ToastEnabled,
+                soundEnabled = _config.SoundEnabled,
+                autoStart = _config.AutoStart,
+                quakeEnabled = _config.QuakeEnabled,
+                quakeLocalIntensity = Math.Round(_config.QuakeLocalIntensity, 1),
+                quakeNotifyMagnitude = Math.Round(_config.QuakeNotifyMagnitude, 1),
+                quakeFullscreenSeconds = _config.QuakeFullscreenSeconds,
+                quakeExitCodeSet = true,
+                quakeExitCodeLength = 6,
+                quakeSound = _config.QuakeSound,
+                remoteEnabled = _config.RemoteEnabled,
+            },
+            weather = new
+            {
+                alertCount = _alerts.Count,
+                headline = top?.Title ?? (_isFetching ? "正在获取…" : (_hasError ? "获取失败" : "暂无预警")),
+                topLevel = top != null ? top.Level.ToString() : "None",
+                source = _source,
+                lastSuccess = _lastSuccess?.ToLocalTime().ToString("HH:mm") ?? "",
+                hasError = _hasError,
+                error = _error,
+            },
+            quake = new
+            {
+                enabled = qs.Enabled,
+                eewOnline = qs.EewOnline,
+                eewEverOk = qs.EewEverOk,
+                officialOnline = qs.OfficialOnline,
+                officialEverOk = qs.OfficialEverOk,
+                localThreshold = Math.Round(qs.LocalThreshold, 1),
+                latest = latestQuake,
+            },
+            fullscreen,
+        };
+        return JsonSerializer.Serialize(state, RemoteJsonOpts);
+    }
+
+    private void SendRemoteWeatherEvent(WeatherAlert alert)
+    {
+        try
+        {
+            var evt = new
+            {
+                type = "event",
+                id = Guid.NewGuid().ToString("N"),
+                ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                kind = "weather",
+                level = alert.Level.ToString(),
+                levelName = LevelInfo.FullName(alert.Level),
+                title = alert.Title,
+                body = alert.Detail,
+                issuer = alert.IssuerOrUnknown,
+                place = _location.Label,
+                time = alert.PubTime.ToLocalTime().ToString("MM-dd HH:mm"),
+                alertId = alert.Id,
+                isTest = alert.IsTest,
+            };
+            _remote?.SendEvent(JsonSerializer.Serialize(evt, RemoteJsonOpts));
+        }
+        catch (Exception ex) { Log.Warn("推送天气事件到手机失败：" + ex.Message); }
+    }
+
+    private void OnQuakeNotifyForRemote(QuakeEvent ev, bool localStrong)
+    {
+        try
+        {
+            var copy = ev.Clone();
+            QuakeMath.Enrich(copy, _location.District.Lat, _location.District.Lon);
+            string prefix = copy.IsTest ? "【测试】" : (localStrong ? "【本辖区地震预警】" : "【地震预警】");
+            string title = prefix + copy.Place + " " + copy.MagnitudeText;
+            string body = localStrong
+                ? $"{copy.OriginTime:HH:mm:ss} 发生 {copy.MagnitudeText} 地震（{copy.DepthText}），距你约 {copy.DistanceKm:0} km，预估本地烈度 {copy.LocalIntensity:0.0} 度。电脑已全屏霸屏预警，可在手机输入 6 位退出码提前解除。"
+                : $"{copy.OriginTime:HH:mm:ss} 发生 {copy.MagnitudeText} 地震（{copy.DepthText}），距你约 {copy.DistanceKm:0} km，预估本地烈度 {copy.LocalIntensity:0.0} 度，未达本辖区全屏阈值，仅推送通知（不倒计时、不霸屏）。";
+            var d = new Dictionary<string, object?>
+            {
+                ["type"] = "event",
+                ["id"] = Guid.NewGuid().ToString("N"),
+                ["ts"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                ["kind"] = localStrong ? "quake_local" : "quake_remote",
+                ["title"] = title,
+                ["body"] = body,
+                ["level"] = localStrong ? "Red" : "Orange",
+                ["place"] = copy.Place,
+                ["magnitude"] = Math.Round(copy.Magnitude, 1),
+                ["magnitudeText"] = copy.MagnitudeText,
+                ["depthText"] = copy.DepthText,
+                ["distanceKm"] = Math.Round(copy.DistanceKm, 1),
+                ["localIntensity"] = Math.Round(copy.LocalIntensity, 1),
+                ["localIntensityRoman"] = copy.LocalIntensityRoman,
+                ["isTest"] = copy.IsTest,
+                ["source"] = copy.SourceText,
+                ["originTime"] = copy.OriginTime.ToLocalTime().ToString("HH:mm:ss"),
+            };
+            // 仅本辖区全屏预警携带倒计时；其他辖区绝不带倒计时字段
+            if (localStrong) d["countdownSeconds"] = QuakeMath.CeilSeconds(copy.CountdownNow);
+            _remote?.SendEvent(JsonSerializer.Serialize(d, RemoteJsonOpts));
+        }
+        catch (Exception ex) { Log.Warn("推送地震事件到手机失败：" + ex.Message); }
+    }
+
+    private void OnFullscreenEndedForRemote(bool byCode)
+    {
+        try
+        {
+            var evt = new
+            {
+                type = "event",
+                id = Guid.NewGuid().ToString("N"),
+                ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                kind = "quake_end",
+                level = "Green",
+                title = "全屏预警已解除",
+                body = byCode ? "电脑端全屏霸屏预警已通过退出码解除。" : "电脑端全屏霸屏预警已结束（自动结束、被撤销或被新预警替换）。",
+            };
+            _remote?.SendEvent(JsonSerializer.Serialize(evt, RemoteJsonOpts));
+        }
+        catch { /* ignore */ }
+        UpdateRemoteState();
+    }
+
+    private void OnRemoteCommand(string plainJson) => Post(() => HandleRemoteCommand(plainJson));
+
+    private void HandleRemoteCommand(string json)
+    {
+        string reqId = "";
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            string type = root.TryGetProperty("type", out var typeEl) && typeEl.ValueKind == JsonValueKind.String ? typeEl.GetString() ?? "" : "";
+            reqId = root.TryGetProperty("reqId", out var rqEl) && rqEl.ValueKind == JsonValueKind.String ? rqEl.GetString() ?? "" : "";
+
+            switch (type)
+            {
+                case "hello":
+                case "get_state":
+                    UpdateRemoteState();
+                    _remote?.SendReply(reqId, true, "已连接，电脑在线");
+                    break;
+                case "set":
+                case "set_settings":
+                    HandleRemoteSet(root, reqId);
+                    break;
+                case "locations":
+                    HandleRemoteLocations(root, reqId);
+                    break;
+                case "unlock":
+                    HandleRemoteUnlock(root, reqId);
+                    break;
+                case "test_fullscreen":
+                    HandleRemoteTestFullscreen(root, reqId);
+                    break;
+                default:
+                    _remote?.SendReply(reqId, false, "不支持的指令类型：" + type);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("处理手机远程指令失败：" + ex.Message);
+            _remote?.SendReply(reqId, false, "电脑端处理指令失败：" + ex.Message);
+        }
+    }
+
+    private void HandleRemoteLocations(JsonElement root, string reqId)
+    {
+        string scope = root.TryGetProperty("scope", out var scEl) && scEl.ValueKind == JsonValueKind.String ? (scEl.GetString() ?? "provinces") : "provinces";
+        string province = root.TryGetProperty("province", out var pvEl) && pvEl.ValueKind == JsonValueKind.String ? (pvEl.GetString() ?? "") : "";
+        string city = root.TryGetProperty("city", out var ctEl) && ctEl.ValueKind == JsonValueKind.String ? (ctEl.GetString() ?? "") : "";
+        if (scope == "all")
+        {
+            var tree = _db.Provinces.Select(p => new
+            {
+                name = p.Name,
+                cities = p.Cities.Select(c => new
+                {
+                    name = c.Name,
+                    districts = c.Districts.Select(d => new { code = d.Id, name = d.Name }).ToList(),
+                }).ToList(),
+            }).ToList();
+            var allMsg = new
+            {
+                type = "location_list",
+                id = Guid.NewGuid().ToString("N"),
+                ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                reqId,
+                scope = "all",
+                selectedId = _config.LocationId,
+                provinces = tree,
+            };
+            _remote?.SendEvent(JsonSerializer.Serialize(allMsg, RemoteJsonOpts));
+            return;
+        }
+        var items = new List<object>();
+        if (scope == "provinces")
+        {
+            foreach (var p in _db.Provinces) items.Add(new { code = p.Name, name = p.Name });
+        }
+        else
+        {
+            var p = _db.Provinces.FirstOrDefault(x => x.Name == province);
+            if (p == null)
+            {
+                _remote?.SendReply(reqId, false, "省份不存在：" + province);
+                return;
+            }
+            if (scope == "cities")
+            {
+                foreach (var c in p.Cities) items.Add(new { code = c.Name, name = c.Name });
+            }
+            else if (scope == "districts")
+            {
+                var c = p.Cities.FirstOrDefault(x => x.Name == city);
+                if (c == null)
+                {
+                    _remote?.SendReply(reqId, false, "城市不存在：" + city);
+                    return;
+                }
+                foreach (var d in c.Districts) items.Add(new { code = d.Id, name = d.Name });
+            }
+            else
+            {
+                _remote?.SendReply(reqId, false, "不支持的地点列表范围：" + scope);
+                return;
+            }
+        }
+        var msg = new
+        {
+            type = "location_list",
+            id = Guid.NewGuid().ToString("N"),
+            ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            reqId,
+            scope,
+            province,
+            city,
+            selectedId = _config.LocationId,
+            items,
+        };
+        _remote?.SendEvent(JsonSerializer.Serialize(msg, RemoteJsonOpts));
+    }
+
+    private void HandleRemoteUnlock(JsonElement root, string reqId)
+    {
+        var now = DateTimeOffset.Now;
+        if (now < _remoteUnlockLockUntil)
+        {
+            int wait = Math.Max(1, (int)Math.Ceiling((_remoteUnlockLockUntil - now).TotalSeconds));
+            _remote?.SendReply(reqId, false, $"退出码连续错误次数过多，请 {wait} 秒后再试");
+            return;
+        }
+        string code = root.TryGetProperty("code", out var codeEl) && codeEl.ValueKind == JsonValueKind.String ? (codeEl.GetString() ?? "").Trim() : "";
+        if (!_quake.HasActiveFullscreen)
+        {
+            _remote?.SendReply(reqId, false, "电脑当前没有正在进行的全屏预警");
+            return;
+        }
+        bool ok = _quake.TryRemoteUnlock(code, out string msg);
+        if (ok)
+        {
+            _remoteUnlockFails = 0;
+            _remoteUnlockLockUntil = DateTimeOffset.MinValue;
+            Log.Info("手机远程输入退出码成功，已解除全屏地震预警");
+        }
+        else
+        {
+            _remoteUnlockFails++;
+            if (_remoteUnlockFails >= 5)
+            {
+                _remoteUnlockFails = 0;
+                _remoteUnlockLockUntil = now.AddSeconds(60);
+                msg += "；连续错误 5 次，已锁定 60 秒";
+            }
+            Log.Warn("手机远程解除失败：退出码错误");
+        }
+        UpdateRemoteState();
+        _remote?.SendReply(reqId, ok, msg);
+    }
+
+    private void HandleRemoteTestFullscreen(JsonElement root, string reqId)
+    {
+        int countdown = 15, seconds = 30;
+        if (root.TryGetProperty("countdownSeconds", out var cdEl) && cdEl.ValueKind == JsonValueKind.Number && cdEl.TryGetInt32(out var cd))
+            countdown = Math.Clamp(cd, 3, 120);
+        if (root.TryGetProperty("fullscreenSeconds", out var fsEl) && fsEl.ValueKind == JsonValueKind.Number && fsEl.TryGetInt32(out var fs))
+            seconds = Math.Clamp(fs, 10, 120);
+        _quake.TestLocal(countdown, _config.QuakeExitCode, _config.QuakeSound, seconds);
+        Log.Info($"手机远程触发全屏测试：倒计时 {countdown}s，持续 {seconds}s");
+        _remote?.SendReply(reqId, true, $"已触发电脑端全屏测试：倒计时 {countdown} 秒，{seconds} 秒后自动结束");
+    }
+
+    private void HandleRemoteSet(JsonElement root, string reqId)
+    {
+        if (!root.TryGetProperty("patch", out var patch) || patch.ValueKind != JsonValueKind.Object)
+        {
+            _remote?.SendReply(reqId, false, "缺少 patch 设置对象");
+            return;
+        }
+        var newCfg = _config.Clone();
+        var sel = _location;
+        string? err = null;
+        void Fail(string m) { if (err == null) err = m; }
+        bool Has(string name, out JsonElement el) => patch.TryGetProperty(name, out el) && el.ValueKind != JsonValueKind.Null && el.ValueKind != JsonValueKind.Undefined;
+
+        if (Has("locationId", out var elLocation))
+        {
+            if (elLocation.ValueKind != JsonValueKind.String) Fail("locationId 格式错误");
+            else
+            {
+                var found = _db.Locate(elLocation.GetString() ?? "");
+                if (found == null) Fail("辖区代码无效，请重新选择省 / 市 / 区县");
+                else sel = found;
+            }
+        }
+        if (Has("bannerSeconds", out var elBanner))
+        {
+            if (elBanner.ValueKind == JsonValueKind.Number && elBanner.TryGetInt32(out var v))
+            {
+                if (v < 3 || v > 600) Fail("预警小窗显示时长需在 3–600 秒之间");
+                else newCfg.BannerSeconds = v;
+            }
+            else Fail("bannerSeconds 格式错误");
+        }
+        if (Has("pollSeconds", out var elPoll))
+        {
+            if (elPoll.ValueKind == JsonValueKind.Number && elPoll.TryGetInt32(out var v))
+            {
+                if (v != 60 && v != 180 && v != 300 && v != 600 && v != 900 && v != 1800) Fail("自动刷新间隔只能为 1 / 3 / 5 / 10 / 15 / 30 分钟");
+                else newCfg.PollSeconds = v;
+            }
+            else Fail("pollSeconds 格式错误");
+        }
+        if (Has("sourceMode", out var elSource))
+        {
+            string sm = elSource.ValueKind == JsonValueKind.String ? elSource.GetString() ?? "" : "";
+            if (sm != "auto" && sm != "xiaomi" && sm != "nmc") Fail("数据源模式无效");
+            else newCfg.SourceMode = sm;
+        }
+        if (Has("toastEnabled", out var elToast))
+        {
+            if (elToast.ValueKind is JsonValueKind.True or JsonValueKind.False) newCfg.ToastEnabled = elToast.GetBoolean();
+            else Fail("toastEnabled 格式错误");
+        }
+        if (Has("soundEnabled", out var elSound))
+        {
+            if (elSound.ValueKind is JsonValueKind.True or JsonValueKind.False) newCfg.SoundEnabled = elSound.GetBoolean();
+            else Fail("soundEnabled 格式错误");
+        }
+        if (Has("autoStart", out var elAuto))
+        {
+            if (elAuto.ValueKind is JsonValueKind.True or JsonValueKind.False) newCfg.AutoStart = elAuto.GetBoolean();
+            else Fail("autoStart 格式错误");
+        }
+        if (Has("quakeEnabled", out var elQe))
+        {
+            if (elQe.ValueKind is JsonValueKind.True or JsonValueKind.False) newCfg.QuakeEnabled = elQe.GetBoolean();
+            else Fail("quakeEnabled 格式错误");
+        }
+        if (Has("quakeSound", out var elQs))
+        {
+            if (elQs.ValueKind is JsonValueKind.True or JsonValueKind.False) newCfg.QuakeSound = elQs.GetBoolean();
+            else Fail("quakeSound 格式错误");
+        }
+        if (Has("quakeLocalIntensity", out var elQi))
+        {
+            if (elQi.ValueKind == JsonValueKind.Number && elQi.TryGetDouble(out var v) && double.IsFinite(v))
+            {
+                if (v < 3.0 || v > 12.0) Fail("触发全屏的预估本地烈度需在 3–12 度之间");
+                else newCfg.QuakeLocalIntensity = Math.Round(v, 1);
+            }
+            else Fail("quakeLocalIntensity 格式错误");
+        }
+        if (Has("quakeNotifyMagnitude", out var elQm))
+        {
+            if (elQm.ValueKind == JsonValueKind.Number && elQm.TryGetDouble(out var v) && double.IsFinite(v))
+            {
+                if (v < 0.0 || v > 9.0) Fail("全国地震通知最低震级需在 0–9 级之间");
+                else newCfg.QuakeNotifyMagnitude = Math.Round(v, 1);
+            }
+            else Fail("quakeNotifyMagnitude 格式错误");
+        }
+        if (Has("quakeFullscreenSeconds", out var elQf))
+        {
+            if (elQf.ValueKind == JsonValueKind.Number && elQf.TryGetInt32(out var v))
+            {
+                if (v < 10 || v > 1800) Fail("全屏预警持续时长需在 10–1800 秒之间");
+                else newCfg.QuakeFullscreenSeconds = v;
+            }
+            else Fail("quakeFullscreenSeconds 格式错误");
+        }
+        if (Has("quakeExitCode", out var elCode))
+        {
+            if (elCode.ValueKind != JsonValueKind.String) Fail("quakeExitCode 格式错误");
+            else
+            {
+                string code = (elCode.GetString() ?? "").Trim();
+                if (code.Length > 0)
+                {
+                    if (code.Length != 6 || !code.All(char.IsAsciiDigit)) Fail("全屏应急退出码必须为 6 位数字");
+                    else newCfg.QuakeExitCode = code;
+                }
+            }
+        }
+
+        if (err != null)
+        {
+            _remote?.SendReply(reqId, false, err);
+            return;
+        }
+        newCfg.LocationId = sel.District.Id;
+        ApplyConfig(newCfg, sel);
+        UpdateRemoteState();
+        _remote?.SendReply(reqId, true, $"设置已同步到电脑（辖区：{sel.Label}）");
     }
 
     // ------------------------------------------------------------------

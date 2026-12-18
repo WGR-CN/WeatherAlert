@@ -33,6 +33,34 @@ internal sealed class QuakeAlertForm : Form
     public string EventKey => _ev.Key;
     public bool IsTest => _ev.IsTest;
     public bool WasUnlockedByCode { get; private set; }
+    public DateTimeOffset EndAt => _endAt;
+    public QuakeEvent CurrentEvent => _ev;
+    public bool SoundEnabled => _soundEnabled;
+    public string ExitCodeLength => _exitCode.Length.ToString();
+
+    /// <summary>手机远程解除：校验同一 6 位应急退出码（仅在 UI 线程调用）。</summary>
+    public bool TryUnlockByCode(string code, out string message)
+    {
+        if (_unlocked)
+        {
+            message = "全屏预警已解除";
+            return true;
+        }
+        string input = (code ?? "").Trim();
+        if (RemoteCrypto.FixedTimeEquals(input, _exitCode))
+        {
+            Log.Info("全屏地震预警已通过手机远程退出码解除");
+            UnlockAndClose(true);
+            message = "全屏预警已解除";
+            return true;
+        }
+        _entered = "";
+        _wrong = true;
+        try { SystemSounds.Exclamation.Play(); } catch { /* ignore */ }
+        Invalidate();
+        message = "退出码错误，请重新输入 6 位数字";
+        return false;
+    }
 
     public QuakeAlertForm(QuakeEvent ev, int lockSeconds, string exitCode, bool soundEnabled)
     {

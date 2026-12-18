@@ -12,8 +12,8 @@
     <AssemblyName>天气预警</AssemblyName>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>1.1.0</Version>
-    <FileVersion>1.1.0.0</FileVersion>
+    <Version>1.2.0</Version>
+    <FileVersion>1.2.0.0</FileVersion>
     <Product>天气预警</Product>
     <AssemblyTitle>天气预警</AssemblyTitle>
     <Company>WeatherAlert</Company>

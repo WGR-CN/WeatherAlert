@@ -17,6 +17,13 @@ internal sealed class QuakeMonitorSnapshot
     public double LocalThreshold { get; init; }
 }
 
+internal sealed class QuakeFullscreenInfo
+{
+    public QuakeEvent Event { get; init; } = null!;
+    public DateTimeOffset EndAt { get; init; }
+    public double AutoCloseRemainingSeconds { get; init; }
+}
+
 /// <summary>
 /// 地震预警核心：2 秒轮询 EEW（CAPQHT 优先 / Wolfx 备用），60 秒轮询中国地震台网官方速报；
 /// 全国地震按震级阈值推送系统通知；本辖区预估烈度达到阈值时弹出全屏霸屏闪红预警并显示 S 波倒计时。
@@ -34,6 +41,10 @@ internal sealed class QuakeMonitor : IDisposable
     private readonly Func<LocationSelection> _loc;
     private readonly ToastService _toast;
     private readonly Action _stateChanged;
+    private readonly Action<QuakeEvent, bool>? _onNotify;
+
+    /// <summary>全屏预警结束（true=通过退出码解除，false=到时自动结束 / 被撤销 / 被新预警替换）。</summary>
+    public event Action<bool>? FullscreenEnded;
 
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 400 };
     private readonly CancellationTokenSource _cts = new();
@@ -81,13 +92,15 @@ internal sealed class QuakeMonitor : IDisposable
         public double Lon;
     }
 
-    public QuakeMonitor(Action<Action> post, Func<AppConfig> cfg, Func<LocationSelection> loc, ToastService toast, Action stateChanged)
+    public QuakeMonitor(Action<Action> post, Func<AppConfig> cfg, Func<LocationSelection> loc, ToastService toast, Action stateChanged,
+        Action<QuakeEvent, bool>? onNotify = null)
     {
         _post = post;
         _cfg = cfg;
         _loc = loc;
         _toast = toast;
         _stateChanged = stateChanged;
+        _onNotify = onNotify;
         foreach (var n in cfg().QuakeNotified) _known.Add(n.Id);
         _timer.Tick += (_, _) => OnTimer();
     }
@@ -140,6 +153,43 @@ internal sealed class QuakeMonitor : IDisposable
             AlertIsTest = _alertForm != null && _alertForm.IsTest,
             LocalThreshold = cfg.QuakeLocalIntensity,
         };
+    }
+
+    public bool HasActiveFullscreen => _alertForm != null && !_alertForm.IsDisposed;
+
+    /// <summary>当前全屏霸屏预警快照（无全屏时返回 null）。必须在 UI 线程调用。</summary>
+    public QuakeFullscreenInfo? GetFullscreenInfo()
+    {
+        var form = _alertForm;
+        if (form == null || form.IsDisposed) return null;
+        var ev = form.CurrentEvent.Clone();
+        var d = _loc().District;
+        QuakeMath.Enrich(ev, d.Lat, d.Lon);
+        return new QuakeFullscreenInfo
+        {
+            Event = ev,
+            EndAt = form.EndAt,
+            AutoCloseRemainingSeconds = Math.Max(0, (form.EndAt - DateTimeOffset.Now).TotalSeconds),
+        };
+    }
+
+    /// <summary>手机远程解除：校验 6 位退出码（必须在 UI 线程调用）。</summary>
+    public bool TryRemoteUnlock(string code, out string message)
+    {
+        var form = _alertForm;
+        if (form == null || form.IsDisposed)
+        {
+            message = "当前没有正在进行的全屏预警";
+            return false;
+        }
+        bool ok = form.TryUnlockByCode(code, out message);
+        if (ok) RaiseState();
+        return ok;
+    }
+
+    private void NotifyRemote(QuakeEvent ev, bool localStrong)
+    {
+        try { _onNotify?.Invoke(ev, localStrong); } catch { /* ignore */ }
     }
 
     private void RaiseState()
@@ -269,6 +319,7 @@ internal sealed class QuakeMonitor : IDisposable
                     st.Notified = true;
                     Log.Info($"EEW 修订后达到通知阈值：{ev.Place} {ev.MagnitudeText}（第 {ev.ReportNum} 报）-> 仅推送通知");
                     _toast.ShowQuake(ev, localStrong: false, silent: false);
+                    NotifyRemote(ev, false);
                 }
                 if (fresh && !st.LocalTriggered && cfg.QuakeEnabled && ev.LocalIntensity >= cfg.QuakeLocalIntensity)
                 {
@@ -278,6 +329,7 @@ internal sealed class QuakeMonitor : IDisposable
                         st.Notified = true;
                         MarkNotified(ev);
                         _toast.ShowQuake(ev, localStrong: true, silent: true);
+                        NotifyRemote(ev, true);
                     }
                     TriggerFullscreen(ev);
                     st.LocalTriggered = true;
@@ -314,6 +366,7 @@ internal sealed class QuakeMonitor : IDisposable
             st.Notified = true;
             Log.Info($"EEW 新地震：{ev.Place} {ev.MagnitudeText}，深度 {ev.DepthText}，距辖区 {ev.DistanceKm:0} km，预估本地烈度 {ev.LocalIntensity:0.0} 度，第 {ev.ReportNum} 报" + (local ? " -> 触发全屏预警" : " -> 仅推送通知"));
             _toast.ShowQuake(ev, localStrong: local, silent: local);
+            NotifyRemote(ev, local);
         }
         else if (!shouldNotify)
         {
@@ -395,6 +448,7 @@ internal sealed class QuakeMonitor : IDisposable
             processed++;
             Log.Info($"官方速报新地震：{ev.Place} {ev.MagnitudeText}，深度 {ev.DepthText}，距辖区 {ev.DistanceKm:0} km，预估本地烈度 {ev.LocalIntensity:0.0} 度" + (local ? " -> 触发全屏预警" : " -> 仅推送通知"));
             _toast.ShowQuake(ev, localStrong: local, silent: local);
+            NotifyRemote(ev, local);
             if (local) TriggerFullscreen(ev);
         }
 
@@ -467,14 +521,19 @@ internal sealed class QuakeMonitor : IDisposable
         _alertEventKey = ev.Key;
         form.ClosedByUser += () =>
         {
+            bool byCode = form.WasUnlockedByCode;
+            bool isTest = form.IsTest;
             _post(() =>
             {
                 if (ReferenceEquals(_alertForm, form)) _alertForm = null;
                 if (_alertEventKey == ev.Key) _alertEventKey = null;
                 RaiseState();
+                try { FullscreenEnded?.Invoke(byCode); } catch { /* ignore */ }
+                if (isTest) Log.Info("全屏地震[测试]已结束" + (byCode ? "（退出码解除）" : "（自动结束/强制关闭）"));
             });
         };
         form.Show();
+        NotifyRemote(ev, true);
         RaiseState();
     }
 
@@ -530,14 +589,18 @@ internal sealed class QuakeMonitor : IDisposable
         _alertEventKey = ev.Key;
         form.ClosedByUser += () =>
         {
+            bool byCode = form.WasUnlockedByCode;
             _post(() =>
             {
                 if (ReferenceEquals(_alertForm, form)) _alertForm = null;
                 if (_alertEventKey == ev.Key) _alertEventKey = null;
                 RaiseState();
+                try { FullscreenEnded?.Invoke(byCode); } catch { /* ignore */ }
+                Log.Info("全屏地震[测试]已结束" + (byCode ? "（退出码解除）" : "（自动结束/强制关闭）"));
             });
         };
         form.Show();
+        NotifyRemote(ev, true);
         RaiseState();
     }
 
@@ -566,6 +629,7 @@ internal sealed class QuakeMonitor : IDisposable
         QuakeMath.Enrich(ev, d.Lat, d.Lon);
         Log.Info($"测试外地地震通知：{ev.Place} {ev.MagnitudeText}，距辖区 {ev.DistanceKm:0} km，预估本地烈度 {ev.LocalIntensity:0.0} 度 -> 仅通知");
         _toast.ShowQuake(ev, localStrong: false, silent: false);
+        NotifyRemote(ev, false);
     }
 
     public void Dispose()

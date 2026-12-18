@@ -28,6 +28,12 @@ internal sealed class SettingsForm : Form
     private readonly TextBox _txtQuakeCode = new();
     private readonly NumericUpDown _numQuakeCountdown = new();
 
+    // 手机远程控制
+    private readonly CheckBox _chkRemoteEnabled = new();
+    private readonly TextBox _txtRemoteKey = new();
+    private readonly Label _lblRemoteStatus = new();
+    private readonly System.Windows.Forms.Timer _remoteTimer = new() { Interval = 800 };
+
     private static readonly int[] PollOptions = { 60, 180, 300, 600, 900, 1800 };
     private static readonly string[] PollLabels = { "1 分钟", "3 分钟", "5 分钟", "10 分钟", "15 分钟", "30 分钟" };
 
@@ -296,7 +302,7 @@ internal sealed class SettingsForm : Form
         _txtQuakeCode.Text = _config.QuakeExitCode;
         _txtQuakeCode.TextAlign = HorizontalAlignment.Center;
         card5.Controls.Add(_txtQuakeCode);
-        card5.Controls.Add(MakeHint("4–6 位数字；全屏时输入后按 Enter 提前解除", new Point(330, 241), 250));
+        card5.Controls.Add(MakeHint("6 位数字；全屏时输入后按 Enter 或手机端输入均可解除", new Point(330, 241), 250));
 
         card5.Controls.Add(MakeHint("测试（使用上方当前填写的参数，不会保存设置，也不影响真实预警记录）：", new Point(20, 276), 560));
         card5.Controls.Add(MakeLabel("模拟 S 波倒计时", new Point(20, 306), 9.5f));
@@ -323,7 +329,7 @@ internal sealed class SettingsForm : Form
             string code = (_txtQuakeCode.Text ?? "").Trim();
             if (!IsValidExitCode(code))
             {
-                MessageBox.Show(this, "应急退出码必须是 4–6 位数字，请先修改“全屏应急退出码”。", "地震预警测试", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "应急退出码必须是 6 位数字，请先修改“全屏应急退出码”。", "地震预警测试", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 _txtQuakeCode.Focus();
                 _txtQuakeCode.SelectAll();
                 return;
@@ -350,7 +356,87 @@ internal sealed class SettingsForm : Form
         btnQuakeRemote.Click += (_, _) => _app.TestQuakeRemote();
         card5.Controls.Add(btnQuakeRemote);
 
-        body.Controls.Add(new Panel { Location = new Point(0, 1040), Size = new Size(1, 1) });
+        // ---------- 卡片 6：手机远程控制 ----------
+        var card6 = MakeCard(body, 1040, 214, "手机远程控制（公网）",
+            "通过 EMQX 公共 MQTT 中继 + 端到端 AES-256-GCM 加密；手机 APK 填入同一配对码即可远程改设置、收预警、解除全屏");
+        SetupCheck(_chkRemoteEnabled, "启用手机远程控制（关闭后电脑不再连接公网中继）", new Point(20, 64), _config.RemoteEnabled);
+        card6.Controls.Add(_chkRemoteEnabled);
+
+        card6.Controls.Add(MakeLabel("配对码", new Point(20, 104), 9.5f));
+        _txtRemoteKey.Font = new Font("Consolas", 10.5f, FontStyle.Bold);
+        _txtRemoteKey.Location = new Point(96, 100);
+        _txtRemoteKey.Size = new Size(226, 28);
+        _txtRemoteKey.ReadOnly = true;
+        _txtRemoteKey.BackColor = Color.FromArgb(0xF8, 0xFA, 0xFC);
+        _txtRemoteKey.Text = RemoteCrypto.FormatPairKey(_config.RemotePairKey);
+        card6.Controls.Add(_txtRemoteKey);
+
+        var btnCopyKey = new Button
+        {
+            Text = "复制",
+            Font = Theme.UiFont(9f),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.White,
+            ForeColor = Theme.TextPrimary,
+            Cursor = Cursors.Hand,
+            Size = new Size(66, 28),
+            Location = new Point(332, 100),
+            UseVisualStyleBackColor = false,
+        };
+        btnCopyKey.FlatAppearance.BorderSize = 1;
+        btnCopyKey.FlatAppearance.BorderColor = Theme.Border;
+        btnCopyKey.Click += (_, _) =>
+        {
+            try
+            {
+                Clipboard.SetText(_txtRemoteKey.Text);
+                btnCopyKey.Text = "已复制";
+            }
+            catch { /* ignore */ }
+        };
+        card6.Controls.Add(btnCopyKey);
+
+        var btnRegenKey = new Button
+        {
+            Text = "重新生成",
+            Font = Theme.UiFont(9f),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.White,
+            ForeColor = Theme.TextPrimary,
+            Cursor = Cursors.Hand,
+            Size = new Size(86, 28),
+            Location = new Point(406, 100),
+            UseVisualStyleBackColor = false,
+        };
+        btnRegenKey.FlatAppearance.BorderSize = 1;
+        btnRegenKey.FlatAppearance.BorderColor = Theme.Border;
+        btnRegenKey.Click += (_, _) =>
+        {
+            _txtRemoteKey.Text = RemoteCrypto.FormatPairKey(RemoteCrypto.GeneratePairKey());
+            btnCopyKey.Text = "复制";
+        };
+        card6.Controls.Add(btnRegenKey);
+
+        _lblRemoteStatus.Font = Theme.UiFont(9f, FontStyle.Bold);
+        _lblRemoteStatus.ForeColor = Theme.Accent;
+        _lblRemoteStatus.AutoSize = true;
+        _lblRemoteStatus.Location = new Point(20, 140);
+        _lblRemoteStatus.BackColor = Color.Transparent;
+        card6.Controls.Add(_lblRemoteStatus);
+
+        var remoteHint = new Label
+        {
+            Text = "手机端需安装同版本 APK（见仓库 apk/ 目录）：填写上方配对码后，可修改并同步全部设置、查看电脑状态、接收天气 / 地震 / 全屏霸屏推送；" +
+                   "电脑全屏霸屏时在手机输入 6 位应急退出码即可远程解除。重新生成配对码后需在手机端重新填写，点击“保存并应用”后生效。",
+            Font = Theme.UiFont(8.5f),
+            ForeColor = Theme.TextSecondary,
+            Location = new Point(20, 164),
+            Size = new Size(560, 42),
+            BackColor = Color.Transparent,
+        };
+        card6.Controls.Add(remoteHint);
+
+        body.Controls.Add(new Panel { Location = new Point(0, 1270), Size = new Size(1, 1) });
 
         Controls.Add(body);
         Controls.Add(footer);
@@ -366,7 +452,24 @@ internal sealed class SettingsForm : Form
             var wa = Screen.FromControl(this).WorkingArea;
             if (Height > wa.Height - 12) Height = Math.Max(480, wa.Height - 12);
             if (Top < wa.Top) Top = wa.Top;
+            RefreshRemoteStatus();
         };
+        _remoteTimer.Tick += (_, _) => RefreshRemoteStatus();
+        _remoteTimer.Start();
+        FormClosed += (_, _) =>
+        {
+            try { _remoteTimer.Stop(); _remoteTimer.Dispose(); } catch { /* ignore */ }
+        };
+    }
+
+    private void RefreshRemoteStatus()
+    {
+        bool enabled = _chkRemoteEnabled.Checked;
+        string st = _app.RemoteStatusText;
+        if (!enabled) _lblRemoteStatus.Text = "远程服务：未启用（勾选上方开关并保存后生效）";
+        else if (_app.RemoteConnected) _lblRemoteStatus.Text = $"远程服务：{st} · 手机端可连接（公共中继 {_config.RemoteRelayHost}）";
+        else _lblRemoteStatus.Text = $"远程服务：{st} · 正在通过公共中继 {_config.RemoteRelayHost} 连接…";
+        _lblRemoteStatus.ForeColor = enabled && _app.RemoteConnected ? Color.FromArgb(0x15, 0x80, 0x3D) : Theme.Accent;
     }
 
     private static Label MakeLabel(string text, Point location, float size, bool bold = false)
@@ -434,7 +537,7 @@ internal sealed class SettingsForm : Form
     }
 
     private static bool IsValidExitCode(string code)
-        => code.Length is >= 4 and <= 6 && code.All(char.IsAsciiDigit);
+        => code.Length == 6 && code.All(char.IsAsciiDigit);
 
     private static Panel MakeCard(Control parent, int y, int height, string title, string? subtitle)
     {
@@ -562,9 +665,15 @@ internal sealed class SettingsForm : Form
         string exitCode = (_txtQuakeCode.Text ?? "").Trim();
         if (!IsValidExitCode(exitCode))
         {
-            MessageBox.Show(this, "应急退出码必须是 4–6 位数字。", "天气预警", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "应急退出码必须是 6 位数字。", "天气预警", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             _txtQuakeCode.Focus();
             _txtQuakeCode.SelectAll();
+            return;
+        }
+        string remoteKey = RemoteCrypto.NormalizePairKey(_txtRemoteKey.Text);
+        if (remoteKey.Length != RemoteCrypto.PairKeyLength)
+        {
+            MessageBox.Show(this, "手机远程配对码无效，请点击“重新生成”后再保存。", "天气预警", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
@@ -583,6 +692,10 @@ internal sealed class SettingsForm : Form
             QuakeFullscreenSeconds = (int)_numQuakeSeconds.Value,
             QuakeExitCode = exitCode,
             QuakeSound = _chkQuakeSound.Checked,
+            RemoteEnabled = _chkRemoteEnabled.Checked,
+            RemotePairKey = remoteKey,
+            RemoteRelayHost = _config.RemoteRelayHost,
+            RemoteRelayPort = _config.RemoteRelayPort,
         };
         ResultSelection = sel;
         DialogResult = DialogResult.OK;

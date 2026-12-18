@@ -42,10 +42,20 @@ internal sealed class AppConfig
     public double QuakeNotifyMagnitude { get; set; } = 3.0;
     /// <summary>全屏预警最短持续秒数（到时自动结束；提前解除需输入退出码）</summary>
     public int QuakeFullscreenSeconds { get; set; } = 60;
-    /// <summary>全屏预警应急退出码（4–6 位数字）</summary>
+    /// <summary>全屏预警应急退出码（严格 6 位数字）</summary>
     public string QuakeExitCode { get; set; } = "123456";
     public bool QuakeSound { get; set; } = true;
     public List<NotifiedItem> QuakeNotified { get; set; } = new();
+
+    // ---------- 手机远程控制（公网 MQTT 加密中继） ----------
+    /// <summary>是否启用手机远程控制</summary>
+    public bool RemoteEnabled { get; set; } = true;
+    /// <summary>手机与电脑共用的配对码（20 位 Base32，展示时按 4 组 5 位分隔）</summary>
+    public string RemotePairKey { get; set; } = "";
+    /// <summary>公共 MQTT Broker 地址（默认 EMQX 公共服务器）</summary>
+    public string RemoteRelayHost { get; set; } = "broker.emqx.io";
+    /// <summary>MQTT TLS 端口（默认 8883；TLS 失败时自动回退 1883 明文端口 + 应用层加密）</summary>
+    public int RemoteRelayPort { get; set; } = 8883;
 
     public void Normalize()
     {
@@ -63,8 +73,15 @@ internal sealed class AppConfig
         QuakeNotifyMagnitude = Math.Clamp(double.IsFinite(QuakeNotifyMagnitude) ? QuakeNotifyMagnitude : 3.0, 0.0, 9.0);
         QuakeFullscreenSeconds = Math.Clamp(QuakeFullscreenSeconds <= 0 ? 60 : QuakeFullscreenSeconds, 10, 1800);
         string code = (QuakeExitCode ?? "").Trim();
-        if (code.Length < 4 || code.Length > 6 || !code.All(char.IsAsciiDigit)) code = "123456";
+        if (code.Length != 6 || !code.All(char.IsAsciiDigit)) code = "123456";
         QuakeExitCode = code;
+
+        if (string.IsNullOrWhiteSpace(RemoteRelayHost)) RemoteRelayHost = "broker.emqx.io";
+        RemoteRelayHost = RemoteRelayHost.Trim();
+        if (RemoteRelayPort <= 0 || RemoteRelayPort > 65535) RemoteRelayPort = 8883;
+        string key = RemoteCrypto.NormalizePairKey(RemotePairKey);
+        if (key.Length != RemoteCrypto.PairKeyLength) key = RemoteCrypto.GeneratePairKey();
+        RemotePairKey = key;
     }
 
     private static List<NotifiedItem> PruneNotified(List<NotifiedItem> items, DateTimeOffset now) =>
@@ -94,6 +111,10 @@ internal sealed class AppConfig
         QuakeExitCode = QuakeExitCode,
         QuakeSound = QuakeSound,
         QuakeNotified = QuakeNotified.Select(n => new NotifiedItem { Id = n.Id, Time = n.Time, Title = n.Title }).ToList(),
+        RemoteEnabled = RemoteEnabled,
+        RemotePairKey = RemotePairKey,
+        RemoteRelayHost = RemoteRelayHost,
+        RemoteRelayPort = RemoteRelayPort,
     };
 }
 

@@ -11,10 +11,15 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -59,6 +64,8 @@ public final class RemoteService extends Service {
     private int currentPort = 0;
     private boolean fgStarted = false;
     private int alertSeq = 2000;
+    private PowerManager.WakeLock wakeLock;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     public static void setUiListener(UiListener l) { uiListener = l; }
 
@@ -91,6 +98,41 @@ public final class RemoteService extends Service {
         running = true;
         createChannels();
         loadRecent();
+        acquireWakeLock();
+        registerNetworkCallback();
+    }
+
+    /** 保持 CPU 在休眠/锁屏时仍能按 15 秒周期发送 MQTT 心跳（前台服务常驻，耗电很低）。 */
+    private void acquireWakeLock() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WeatherAlertRemote:keepalive");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire();
+            }
+        } catch (Throwable ignored) { wakeLock = null; }
+    }
+
+    /** 监听网络恢复 / 切换（Wi-Fi ↔ 移动网络），一旦可用立即唤醒客户端重连，不等待退避计时。 */
+    private void registerNetworkCallback() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            NetworkRequest request = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) { wakeClient(); }
+                @Override public void onLost(Network network) { wakeClient(); }
+            };
+            cm.registerNetworkCallback(request, networkCallback);
+        } catch (Throwable ignored) { networkCallback = null; }
+    }
+
+    private void wakeClient() {
+        RemoteClient c = client;
+        if (c != null) { try { c.nudge(); } catch (Throwable ignored) {} }
     }
 
     @Override
@@ -139,6 +181,15 @@ public final class RemoteService extends Service {
     @Override
     public void onDestroy() {
         stopClient();
+        try {
+            if (networkCallback != null) {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+            }
+        } catch (Throwable ignored) {}
+        networkCallback = null;
+        try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Throwable ignored) {}
+        wakeLock = null;
         running = false;
         instance = null;
         super.onDestroy();

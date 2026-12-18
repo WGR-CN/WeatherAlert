@@ -31,6 +31,15 @@ public final class RemoteClient {
     private volatile MqttLite mqtt;
     private Thread thread;
 
+    // 心跳与失效检测：MQTT 3.1.1 的 KeepAlive 要求「客户端 -> Broker」持续发控制报文，
+    // 只收状态不下发任何报文时 Broker 会在 1.5 × KeepAlive（约 67.5 秒）后踢掉客户端，
+    // 表现为每隔约一分钟「连上又重连」。每 15 秒发 PINGREQ 即可稳定保活。
+    private static final long PING_INTERVAL_MS = 15000L;
+    private static final long STALE_TIMEOUT_MS = 40000L; // 15s 心跳 + 余量；超过此时长无任何下行报文视为半开连接
+
+    private final Object sleepLock = new Object();
+    private volatile boolean wakeRequested = false;
+
     public RemoteClient(String pairKey, String host, int port, Callback callback) {
         this.pairKey = RemoteCrypto.normalizePairKey(pairKey);
         this.host = (host == null || host.isEmpty()) ? "broker.emqx.io" : host;
@@ -51,9 +60,32 @@ public final class RemoteClient {
 
     public void stop() {
         running = false;
+        synchronized (sleepLock) { wakeRequested = true; sleepLock.notifyAll(); }
         MqttLite m = mqtt;
         if (m != null) { try { m.close(); } catch (Throwable ignored) {} }
         if (thread != null) thread.interrupt();
+    }
+
+    /**
+     * 外部触发（如系统网络恢复 / Wi-Fi 与移动网络切换）：立即中断退避等待并关闭旧连接，尽快重连。
+     */
+    public void nudge() {
+        synchronized (sleepLock) { wakeRequested = true; sleepLock.notifyAll(); }
+        MqttLite m = mqtt;
+        if (m != null) { try { m.close(); } catch (Throwable ignored) {} }
+    }
+
+    private boolean waitBackoff(int seconds) {
+        long end = System.currentTimeMillis() + seconds * 1000L;
+        synchronized (sleepLock) {
+            while (running && !wakeRequested) {
+                long rem = end - System.currentTimeMillis();
+                if (rem <= 0) break;
+                try { sleepLock.wait(Math.min(500L, rem)); } catch (InterruptedException ie) { return false; }
+            }
+            wakeRequested = false;
+        }
+        return running;
     }
 
     public boolean isConnected() {
@@ -117,7 +149,19 @@ public final class RemoteClient {
                 JSONObject hello = new JSONObject();
                 hello.put("type", "hello");
                 sendCommand(hello);
+                long lastPing = System.currentTimeMillis();
                 while (running && active.isConnected()) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastPing >= PING_INTERVAL_MS) {
+                        lastPing = now;
+                        active.ping();
+                    }
+                    long lastRx = active.getLastReceivedAt();
+                    if (lastRx > 0 && now - lastRx > STALE_TIMEOUT_MS) {
+                        // 半开连接（网络静默中断 / NAT 超时）：主动关闭并重连
+                        active.close();
+                        break;
+                    }
                     Thread.sleep(400);
                 }
             } catch (InterruptedException ie) {
@@ -130,9 +174,7 @@ public final class RemoteClient {
             }
             if (!running) break;
             try { callback.onConnectionChanged(false, "未连接"); } catch (Throwable ignored) {}
-            try {
-                for (int i = 0; i < backoff * 10 && running; i++) Thread.sleep(100);
-            } catch (InterruptedException ie) { break; }
+            if (!waitBackoff(backoff)) break;
             backoff = Math.min(30, backoff * 2);
         }
     }

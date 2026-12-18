@@ -43,6 +43,7 @@ public final class MqttLite {
     private volatile InputStream in;
     private volatile OutputStream out;
     private volatile boolean connected;
+    private volatile long lastReceivedAt = 0L;
     private volatile Listener listener;
     private Thread reader;
 
@@ -56,6 +57,8 @@ public final class MqttLite {
     public void setListener(Listener l) { this.listener = l; }
     public boolean isConnected() { return connected; }
     public boolean isTls() { return useTls; }
+    /** 最近一次收到 Broker 任意报文（含 PINGRESP）的时间戳，用于检测半开连接。 */
+    public long getLastReceivedAt() { return lastReceivedAt; }
 
     private void log(String m) {
         Listener l = listener;
@@ -101,6 +104,7 @@ public final class MqttLite {
                 throw new IOException("MQTT CONNACK 失败 (rc=" + (ack[3] & 0xFF) + ")");
             }
             connected = true;
+            lastReceivedAt = System.currentTimeMillis();
             reader = new Thread(this::readLoop, "wa-mqtt-reader");
             reader.setDaemon(true);
             reader.start();
@@ -235,6 +239,7 @@ public final class MqttLite {
                 if (remaining < 0) break;
                 byte[] body = new byte[remaining];
                 readFully(input, body);
+                lastReceivedAt = System.currentTimeMillis();
                 int type = (h >> 4) & 0x0F;
                 if (type == 3) {
                     handlePublish(h, body);
